@@ -1,0 +1,81 @@
+name: Publish verified CICB release
+
+on:
+  push:
+    branches:
+      - release-input-*
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out verified release input
+        uses: actions/checkout@v4
+
+      - name: Validate release input
+        id: input
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=release-input/manifest.json
+          test -f "$manifest"
+          version="$(jq -r '.version // empty' "$manifest")"
+          artifact="$(jq -r '.artifact // empty' "$manifest")"
+          expected_hash="$(jq -r '.sha256 // empty' "$manifest" | tr '[:upper:]' '[:lower:]')"
+          expected_bytes="$(jq -r '.bytes // empty' "$manifest")"
+          test -n "$version"
+          test "$artifact" = "release-input/CICB-${version}-x64.msi"
+          test -f "$artifact"
+          test -f release-input/notes.md
+          actual_hash="$(sha256sum "$artifact" | cut -d' ' -f1)"
+          actual_bytes="$(stat -c '%s' "$artifact")"
+          test "$actual_hash" = "$expected_hash"
+          test "$actual_bytes" = "$expected_bytes"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "hash=$actual_hash" >> "$GITHUB_OUTPUT"
+          echo "filename=$(basename "$artifact")" >> "$GITHUB_OUTPUT"
+
+      - name: Create release from the exact verified artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.input.outputs.version }}
+          ARTIFACT: ${{ steps.input.outputs.artifact }}
+          HASH: ${{ steps.input.outputs.hash }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Refusing to replace an existing release: $tag" >&2
+            exit 1
+          fi
+          gh release create "$tag" "$ARTIFACT" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --target main \
+            --title "CICB ${VERSION}" \
+            --notes-file release-input/notes.md
+          echo "Published $tag with SHA-256 $HASH"
+
+      - name: Redownload and verify the public asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.input.outputs.version }}
+          HASH: ${{ steps.input.outputs.hash }}
+          FILENAME: ${{ steps.input.outputs.filename }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p public-verify
+          gh release download "v${VERSION}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$FILENAME" \
+            --dir public-verify
+          actual="$(sha256sum "public-verify/$FILENAME" | cut -d' ' -f1)"
+          test "$actual" = "$HASH"
+          echo "Public asset re-download SHA-256 verified: $actual"
